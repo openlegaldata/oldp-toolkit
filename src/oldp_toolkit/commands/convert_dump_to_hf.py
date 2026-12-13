@@ -48,6 +48,9 @@ CASES_FEATURES = Features(
         "type": Value("string"),
         "ecli": Value("string"),
         "content": Value("string"),
+        # In OLDP dumps since the API serializer gained the field; null for
+        # rows from older dumps.
+        "source_url": Value("string"),
     }
 )
 
@@ -117,8 +120,23 @@ REFERENCES_FEATURES = Features(
 )
 
 
-def _jsonl_generator(file_path: str, skip: int = 0, limit: int = None):
+def _project_row(row: dict, features: Features, unknown: set) -> dict:
+    """Shape one JSONL row to the top-level columns of ``features``.
+
+    Columns missing from the row become ``None`` (older dumps lack newer
+    fields). Keys the schema does not know are dropped and collected in
+    ``unknown`` so the caller can report them: a new field in the OLDP API
+    must be added to the schema deliberately, not vanish without a trace.
+    """
+    unknown.update(k for k in row if k not in features)
+    return {col: row.get(col) for col in features}
+
+
+def _jsonl_generator(file_path: str, skip: int = 0, limit: int = None, features: Features = None):
     """Module-level generator over a JSONL (possibly .gz) file.
+
+    With ``features``, every row is shaped to that schema (see
+    :func:`_project_row`) and a warning names the dropped keys at the end.
 
     Mirrors :py:meth:`ConvertDumpToHFCommand._stream_jsonl_data` but as a
     plain function so that :func:`datasets.Dataset.from_generator` can
@@ -134,6 +152,7 @@ def _jsonl_generator(file_path: str, skip: int = 0, limit: int = None):
     mode = "rt" if is_gzipped else "r"
 
     entries_processed = 0
+    unknown = set()
     with open_func(file_path, mode, encoding="utf-8") as fh:
         for i, line in enumerate(fh):
             line = line.strip()
@@ -144,11 +163,19 @@ def _jsonl_generator(file_path: str, skip: int = 0, limit: int = None):
             if limit and entries_processed >= limit:
                 break
             try:
-                yield json.loads(line)
-                entries_processed += 1
+                row = json.loads(line)
             except json.JSONDecodeError as e:
                 logger.warning(f"Failed to parse line {i + 1}: {e}")
                 continue
+            if features is not None:
+                row = _project_row(row, features, unknown)
+            yield row
+            entries_processed += 1
+    if unknown:
+        logger.warning(
+            f"Dropped fields that are not in the schema: {sorted(unknown)}. "
+            "Add them to the Features definition to publish them."
+        )
 
 
 def _detect_type_from_path(path: str) -> str | None:
@@ -594,6 +621,7 @@ class ConvertDumpToHFCommand(BaseCommand):
                     "file_path": args.input_file,
                     "skip": args.skip,
                     "limit": args.limit,
+                    "features": features,
                 },
                 features=features,
             )

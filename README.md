@@ -105,6 +105,7 @@ The `convert_dump_to_hf` command supports multiple output formats:
    - Creates structured directory: `output_dir/config_name/split/`
 
 **Additional Features:**
+- Fixed column schema for cases and laws in `--streaming` mode: fields missing from a row become null (older dumps have no `source_url`), fields the schema does not know are dropped with a warning
 - HTML to Markdown conversion (use `--no-process` to skip)
 - Legal reference extraction using RefExtractor
 - Support for gzipped input files

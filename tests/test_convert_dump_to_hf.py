@@ -1,18 +1,25 @@
 """Tests for ConvertDumpToHFCommand."""
 
+import gzip
 import json
+import logging
 import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from datasets import Dataset
 
 from oldp_toolkit.commands.convert_dump_to_hf import (
+    CASES_FEATURES,
     REFERENCES_DROP_COLUMNS,
     REFERENCES_FEATURES,
     ConvertDumpToHFCommand,
     _detect_type_from_path,
+    _jsonl_generator,
 )
+
+FIXTURES = Path(__file__).parent / "fixtures" / "dumps"
 
 
 @pytest.mark.parametrize(
@@ -842,3 +849,74 @@ def test_handle_dispatch_references(mock_save, mock_loader):
     command.handle(args)
     mock_loader.assert_called_once_with(args.input_file, args.skip, args.limit)
     mock_save.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Streaming schema: source_url and schema drift
+# ---------------------------------------------------------------------------
+
+
+def _write_jsonl(path, rows):
+    with open(path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+
+def _fixture_cases():
+    with gzip.open(FIXTURES / "cases.10.jsonl.gz", "rt", encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh]
+
+
+def _streamed(path, features):
+    return Dataset.from_generator(
+        _jsonl_generator,
+        gen_kwargs={"file_path": str(path), "skip": 0, "limit": None, "features": features},
+        features=features,
+    )
+
+
+def test_streaming_cases_keep_source_url(tmp_path):
+    rows = _fixture_cases()
+    for i, row in enumerate(rows):
+        row["source_url"] = f"https://example.org/{i}"
+    path = tmp_path / "cases.jsonl"
+    _write_jsonl(path, rows)
+
+    ds = _streamed(path, CASES_FEATURES)
+
+    assert "source_url" in ds.column_names
+    assert ds["source_url"] == [f"https://example.org/{i}" for i in range(len(rows))]
+
+
+def test_streaming_cases_from_old_dump_get_null_source_url(tmp_path):
+    rows = _fixture_cases()
+    assert all("source_url" not in row for row in rows)
+    path = tmp_path / "cases.jsonl"
+    _write_jsonl(path, rows)
+
+    ds = _streamed(path, CASES_FEATURES)
+
+    assert ds.features == CASES_FEATURES
+    assert ds["source_url"] == [None] * len(rows)
+
+
+def test_streaming_drops_unknown_fields_with_warning(tmp_path, caplog):
+    rows = _fixture_cases()
+    for row in rows:
+        row["review_status"] = "accepted"
+    path = tmp_path / "cases.jsonl"
+    _write_jsonl(path, rows)
+
+    with caplog.at_level(logging.WARNING):
+        out = list(_jsonl_generator(str(path), features=CASES_FEATURES))
+
+    assert all("review_status" not in row for row in out)
+    assert any("review_status" in rec.getMessage() for rec in caplog.records)
+
+
+def test_jsonl_generator_without_features_yields_rows_unchanged(tmp_path):
+    rows = _fixture_cases()
+    path = tmp_path / "cases.jsonl"
+    _write_jsonl(path, rows)
+
+    assert list(_jsonl_generator(str(path))) == rows
