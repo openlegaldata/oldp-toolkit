@@ -12,6 +12,7 @@ from datasets import Dataset
 
 from oldp_toolkit.commands.convert_dump_to_hf import (
     CASES_FEATURES,
+    NEVER_PUBLISH_FIELDS,
     REFERENCES_DROP_COLUMNS,
     REFERENCES_FEATURES,
     ConvertDumpToHFCommand,
@@ -875,43 +876,91 @@ def _streamed(path, features):
     )
 
 
-def test_streaming_cases_keep_source_url(tmp_path):
+INTERNAL = {"source_url": "https://portal.example.org/doc-4711.pdf", "review_status": "accepted", "review_note": "n"}
+
+
+def _cases_with_internal_fields(tmp_path):
     rows = _fixture_cases()
-    for i, row in enumerate(rows):
-        row["source_url"] = f"https://example.org/{i}"
+    for row in rows:
+        row.update(INTERNAL)
     path = tmp_path / "cases.jsonl"
     _write_jsonl(path, rows)
-
-    ds = _streamed(path, CASES_FEATURES)
-
-    assert "source_url" in ds.column_names
-    assert ds["source_url"] == [f"https://example.org/{i}" for i in range(len(rows))]
+    return path
 
 
-def test_streaming_cases_from_old_dump_get_null_source_url(tmp_path):
-    rows = _fixture_cases()
-    assert all("source_url" not in row for row in rows)
-    path = tmp_path / "cases.jsonl"
-    _write_jsonl(path, rows)
+def test_streaming_never_publishes_internal_fields(tmp_path, caplog):
+    path = _cases_with_internal_fields(tmp_path)
 
-    ds = _streamed(path, CASES_FEATURES)
+    with caplog.at_level(logging.WARNING):
+        ds = _streamed(path, CASES_FEATURES)
 
     assert ds.features == CASES_FEATURES
-    assert ds["source_url"] == [None] * len(rows)
+    assert not NEVER_PUBLISH_FIELDS & set(ds.column_names)
+    # Internal fields are expected input, not schema drift: no warning.
+    assert not caplog.records
+
+
+def test_non_streaming_never_publishes_internal_fields(tmp_path):
+    path = _cases_with_internal_fields(tmp_path)
+
+    rows = ConvertDumpToHFCommand()._load_jsonl_data(str(path))
+
+    assert len(rows) == 10
+    assert all(not NEVER_PUBLISH_FIELDS & set(row) for row in rows)
+    assert "doc-4711" not in json.dumps(rows)
+
+
+def test_convert_cli_output_has_no_internal_fields(tmp_path):
+    """End to end through ``handle``: neither mode writes the fields."""
+    path = _cases_with_internal_fields(tmp_path)
+    for streaming in (True, False):
+        out = tmp_path / f"out-{streaming}.jsonl"
+        args = Mock(
+            input_file=str(path),
+            output=str(out),
+            type="cases",
+            format="jsonl",
+            skip=0,
+            limit=None,
+            no_process=False,
+            num_proc=None,
+            streaming=streaming,
+            config_name=None,
+            split="train",
+            private=False,
+        )
+        ConvertDumpToHFCommand().handle(args)
+        text = out.read_text()
+        assert text.count("\n") == 10
+        assert "doc-4711" not in text
+        assert "source_url" not in text and "review_note" not in text
+        assert "markdown_content" in text
+
+
+def test_streaming_fills_missing_columns_with_null(tmp_path):
+    rows = _fixture_cases()
+    for row in rows:
+        del row["ecli"]
+    path = tmp_path / "cases.jsonl"
+    _write_jsonl(path, rows)
+
+    ds = _streamed(path, CASES_FEATURES)
+
+    assert ds["ecli"] == [None] * len(rows)
 
 
 def test_streaming_drops_unknown_fields_with_warning(tmp_path, caplog):
     rows = _fixture_cases()
     for row in rows:
-        row["review_status"] = "accepted"
+        row["brand_new_field"] = "x"
     path = tmp_path / "cases.jsonl"
     _write_jsonl(path, rows)
 
     with caplog.at_level(logging.WARNING):
         out = list(_jsonl_generator(str(path), features=CASES_FEATURES))
 
-    assert all("review_status" not in row for row in out)
-    assert any("review_status" in rec.getMessage() for rec in caplog.records)
+    assert all("brand_new_field" not in row for row in out)
+    assert any("brand_new_field" in rec.getMessage() for rec in caplog.records)
 
 
 def test_jsonl_generator_without_features_yields_rows_unchanged(tmp_path):

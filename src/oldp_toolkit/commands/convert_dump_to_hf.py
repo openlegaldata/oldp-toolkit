@@ -48,11 +48,23 @@ CASES_FEATURES = Features(
         "type": Value("string"),
         "ecli": Value("string"),
         "content": Value("string"),
-        # In OLDP dumps since the API serializer gained the field; null for
-        # rows from older dumps.
-        "source_url": Value("string"),
     }
 )
+
+
+# Internal fields that must never reach a published dataset, whatever the
+# input dump contains. ``source_url`` (the address the ingestor fetched a
+# decision from) was part of OLDP's case serializer for a while, so dumps
+# taken in that period carry it. The review fields are staff-only. They are
+# removed from every JSONL row on load, in streaming and non-streaming mode.
+NEVER_PUBLISH_FIELDS = frozenset({"source_url", "review_status", "review_note"})
+
+
+def _strip_internal_fields(row: dict) -> dict:
+    """Remove :data:`NEVER_PUBLISH_FIELDS` from a JSONL row (in place)."""
+    for field in NEVER_PUBLISH_FIELDS:
+        row.pop(field, None)
+    return row
 
 
 # Explicit HF features schema for the *raw* laws JSONL (before
@@ -123,10 +135,11 @@ REFERENCES_FEATURES = Features(
 def _project_row(row: dict, features: Features, unknown: set) -> dict:
     """Shape one JSONL row to the top-level columns of ``features``.
 
-    Columns missing from the row become ``None`` (older dumps lack newer
-    fields). Keys the schema does not know are dropped and collected in
-    ``unknown`` so the caller can report them: a new field in the OLDP API
-    must be added to the schema deliberately, not vanish without a trace.
+    Columns missing from the row become ``None``. Keys the schema does not
+    know are dropped and collected in ``unknown`` so the caller can report
+    them: a new field in the OLDP API is either added to the schema or to
+    :data:`NEVER_PUBLISH_FIELDS` deliberately, it does not pass or vanish
+    without a trace.
     """
     unknown.update(k for k in row if k not in features)
     return {col: row.get(col) for col in features}
@@ -167,6 +180,7 @@ def _jsonl_generator(file_path: str, skip: int = 0, limit: int = None, features:
             except json.JSONDecodeError as e:
                 logger.warning(f"Failed to parse line {i + 1}: {e}")
                 continue
+            row = _strip_internal_fields(row)
             if features is not None:
                 row = _project_row(row, features, unknown)
             yield row
@@ -174,7 +188,8 @@ def _jsonl_generator(file_path: str, skip: int = 0, limit: int = None, features:
     if unknown:
         logger.warning(
             f"Dropped fields that are not in the schema: {sorted(unknown)}. "
-            "Add them to the Features definition to publish them."
+            "Add them to the Features definition to publish them, "
+            "or to NEVER_PUBLISH_FIELDS if they are internal."
         )
 
 
@@ -271,7 +286,7 @@ class ConvertDumpToHFCommand(BaseCommand):
                     break
 
                 try:
-                    data.append(json.loads(line))
+                    data.append(_strip_internal_fields(json.loads(line)))
                     entries_processed += 1
                 except json.JSONDecodeError as e:
                     logger.warning(f"Failed to parse line {i + 1}: {e}")
@@ -312,7 +327,7 @@ class ConvertDumpToHFCommand(BaseCommand):
                     break
 
                 try:
-                    yield json.loads(line)
+                    yield _strip_internal_fields(json.loads(line))
                     entries_processed += 1
                 except json.JSONDecodeError as e:
                     logger.warning(f"Failed to parse line {i + 1}: {e}")
